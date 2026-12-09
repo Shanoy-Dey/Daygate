@@ -190,7 +190,7 @@ fun MorningGateScreen(
                                     verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
                                     Text(
-                                        "Quick 1-tap tag for "${missedTask.title}":",
+                                        "Quick 1-tap tag for '${missedTask.title}':",
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold
                                     )
