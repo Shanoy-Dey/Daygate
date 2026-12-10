@@ -10,6 +10,7 @@ import java.util.Locale
 
 object AlarmDetector {
     const val ALARMY_PACKAGE = "droom.sleepIfUCan"
+    const val ALARMY_PRO_PACKAGE = "droom.sleepIfUCan.pro"
 
     val CLOCK_PACKAGES = setOf(
         "com.google.android.deskclock",
@@ -22,11 +23,14 @@ object AlarmDetector {
     )
 
     fun isAlarmyInstalled(context: Context): Boolean {
-        return try {
-            context.packageManager.getPackageInfo(ALARMY_PACKAGE, 0)
-            true
-        } catch (_: PackageManager.NameNotFoundException) {
-            false
+        val candidates = listOf(ALARMY_PACKAGE, ALARMY_PRO_PACKAGE)
+        return candidates.any { pkg ->
+            try {
+                context.packageManager.getPackageInfo(pkg, 0)
+                true
+            } catch (_: PackageManager.NameNotFoundException) {
+                false
+            }
         }
     }
 
@@ -44,7 +48,10 @@ object AlarmDetector {
      */
     fun isPriorityAlarmPackage(packageName: String?): Boolean {
         if (packageName.isNullOrBlank()) return false
-        return packageName == ALARMY_PACKAGE || CLOCK_PACKAGES.contains(packageName)
+        val lower = packageName.lowercase(Locale.ROOT)
+        return lower.contains("sleepifucan") ||
+            lower.contains("alarmy") ||
+            CLOCK_PACKAGES.contains(packageName)
     }
 
     fun getNextSystemAlarmText(context: Context): String? {

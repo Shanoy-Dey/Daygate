@@ -31,6 +31,7 @@ class LocalStore(context: Context) {
         private const val KEY_POD_CODE = "pod_code"
         private const val KEY_HISTORY = "daily_history"
         private const val KEY_FORCE_SIMULATE = "force_simulate_gate"
+        private const val KEY_ARMED_ALARM = "armed_for_next_alarm"
         private const val KEY_WINDOW_START_HOUR = "window_start_hour"
         private const val KEY_WINDOW_END_HOUR = "window_end_hour"
 
@@ -59,7 +60,10 @@ class LocalStore(context: Context) {
         saveTodayTasks(emptyList())
         saveStreaks(StreakStats(gateStreak = 4, executionStreak = 3, shields = 1, podCombo = 3))
         saveGatedPackages(DEFAULT_GATED_APPS.keys)
-        prefs.edit().putString(KEY_POD_CODE, "DG-742").apply()
+        prefs.edit()
+            .putString(KEY_POD_CODE, "DG-742")
+            .putBoolean(KEY_ARMED_ALARM, true)
+            .apply()
         seedPodMembers()
         seedHistory()
     }
@@ -141,7 +145,7 @@ class LocalStore(context: Context) {
         prefs.edit().putBoolean(KEY_LOGGED_IN, false).apply()
     }
 
-    // --- Morning Window ---
+    // --- Morning Window & Alarmy Arming ---
     fun getWindowStartHour(): Int = prefs.getInt(KEY_WINDOW_START_HOUR, 5)
     fun getWindowEndHour(): Int = prefs.getInt(KEY_WINDOW_END_HOUR, 13)
 
@@ -152,8 +156,17 @@ class LocalStore(context: Context) {
             .apply()
     }
 
+    fun isArmedForNextAlarm(): Boolean = prefs.getBoolean(KEY_ARMED_ALARM, true)
+
+    fun setArmedForNextAlarm(armed: Boolean) {
+        prefs.edit().putBoolean(KEY_ARMED_ALARM, armed).apply()
+        if (armed) {
+            triggerSimulatedMorningGate()
+        }
+    }
+
     fun isWithinMorningWindow(): Boolean {
-        if (prefs.getBoolean(KEY_FORCE_SIMULATE, false)) return true
+        if (prefs.getBoolean(KEY_FORCE_SIMULATE, false) || isArmedForNextAlarm()) return true
         val hour = LocalTime.now().hour
         val start = getWindowStartHour()
         val end = getWindowEndHour()
@@ -185,6 +198,7 @@ class LocalStore(context: Context) {
         prefs.edit()
             .putLong(KEY_SNOOZE_UNTIL, System.currentTimeMillis() + fifteenMinutes)
             .putBoolean(KEY_FORCE_SIMULATE, false)
+            .putBoolean(KEY_ARMED_ALARM, false)
             .apply()
         saveStreaks(stats.copy(snoozesUsedThisWeek = stats.snoozesUsedThisWeek + 1))
         return true
@@ -249,6 +263,7 @@ class LocalStore(context: Context) {
             .putString(KEY_LAST_CLEARED_DATE, LocalDate.now().toString())
             .putLong(KEY_SNOOZE_UNTIL, 0L)
             .putBoolean(KEY_FORCE_SIMULATE, false)
+            .putBoolean(KEY_ARMED_ALARM, false)
             .apply()
     }
 
@@ -263,6 +278,14 @@ class LocalStore(context: Context) {
 
     fun saveTodayTasks(tasks: List<TaskItem>) {
         prefs.edit().putString(KEY_TODAY_TASKS, encodeTasks(tasks)).apply()
+    }
+
+    fun addTodayTask(title: String) {
+        val clean = title.trim()
+        if (clean.isBlank()) return
+        val list = getTodayTasks().toMutableList()
+        list.add(TaskItem(title = clean))
+        saveTodayTasks(list)
     }
 
     // --- History ---
@@ -344,10 +367,6 @@ class LocalStore(context: Context) {
 
     // --- Pod ---
     fun getPodCode(): String = prefs.getString(KEY_POD_CODE, "DG-742") ?: "DG-742"
-
-    fun setPodCode(code: String) {
-        prefs.edit().putString(KEY_POD_CODE, code.trim().uppercase()).apply()
-    }
 
     fun getPodMembersWithSelf(): List<PodMember> {
         val session = getSession()
