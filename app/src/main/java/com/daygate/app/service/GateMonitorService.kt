@@ -20,6 +20,14 @@ import com.daygate.app.data.LocalStore
 import com.daygate.app.ui.screens.GateActivity
 import com.daygate.app.util.PermissionHelper
 
+/**
+ * 3-Layer Alarmy-Second Wakeup Engine:
+ * 1) Fast 650ms UsageEvents transition watch during the Morning Window.
+ *    The instant Alarmy (or System Clock) leaves foreground, DayGate wakes up.
+ * 2) Multi-alarm yield: if Alarmy returns to foreground while GateActivity is open,
+ *    DayGate broadcasts ACTION_YIELD_TO_ALARMY so Alarmy always gets 100% front focus.
+ * 3) High-priority Full-Screen Intent notification fallback if background launch is throttled.
+ */
 class GateMonitorService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -28,10 +36,13 @@ class GateMonitorService : Service() {
     private var lastGateLaunchMillis: Long = 0L
 
     companion object {
-        private const val CHANNEL_ID = "daygate_monitor_channel"
+        private const val MONITOR_CHANNEL_ID = "daygate_monitor_channel"
+        private const val WAKEUP_CHANNEL_ID = "daygate_wakeup_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val POLL_INTERVAL_MS = 1200L
+        private const val WAKEUP_NOTIF_ID = 1002
+        private const val POLL_INTERVAL_MS = 650L
         const val ACTION_UNLOCK_TRIGGER = "com.daygate.app.ACTION_UNLOCK_TRIGGER"
+        const val ACTION_YIELD_TO_ALARMY = "com.daygate.app.ACTION_YIELD_TO_ALARMY"
 
         fun start(context: Context, fromUnlock: Boolean = false) {
             val intent = Intent(context, GateMonitorService::class.java).apply {
@@ -55,15 +66,13 @@ class GateMonitorService : Service() {
     override fun onCreate() {
         super.onCreate()
         store = LocalStore(this)
-        createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
+        createNotificationChannels()
+        startForeground(NOTIFICATION_ID, buildMonitorNotification())
         handler.post(pollRunnable)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_UNLOCK_TRIGGER) {
-            // Exact moment the lock screen is dismissed:
-            // Only pop DayGate if Alarmy/Clock is NOT currently in the foreground.
             val currentFg = queryForegroundPackage()
             if (!AlarmDetector.isPriorityAlarmPackage(currentFg) && shouldEnforceGate()) {
                 launchGateOverlay()
@@ -81,6 +90,7 @@ class GateMonitorService : Service() {
 
     private fun shouldEnforceGate(): Boolean {
         if (!store.getSession().isLoggedIn) return false
+        if (!store.isWithinMorningWindow()) return false
         if (store.isMorningGateClearedToday()) return false
         if (store.isSnoozedNow()) return false
         return true
@@ -90,8 +100,16 @@ class GateMonitorService : Service() {
         if (!PermissionHelper.hasUsageStatsPermission(this)) return
         val currentPkg = queryForegroundPackage() ?: return
 
-        // 1. NEVER interrupt or cover Alarmy, System Clock, or DayGate itself.
-        if (currentPkg == packageName || AlarmDetector.isPriorityAlarmPackage(currentPkg)) {
+        // Layer 2: If Alarmy or System Clock comes to the front, yield immediately!
+        if (AlarmDetector.isPriorityAlarmPackage(currentPkg)) {
+            if (lastForegroundPackage == packageName) {
+                sendBroadcast(Intent(ACTION_YIELD_TO_ALARMY).setPackage(packageName))
+            }
+            lastForegroundPackage = currentPkg
+            return
+        }
+
+        if (currentPkg == packageName) {
             lastForegroundPackage = currentPkg
             return
         }
@@ -101,8 +119,7 @@ class GateMonitorService : Service() {
             return
         }
 
-        // 2. Alarmy-Second Rule:
-        // If user just dismissed Alarmy (or System Clock) and left it, pop DayGate immediately!
+        // Layer 1: Alarmy just finished OR a gated distraction app was opened
         val justDismissedAlarm = AlarmDetector.isPriorityAlarmPackage(lastForegroundPackage)
         val openedGatedApp = store.getGatedPackages().contains(currentPkg)
 
@@ -114,21 +131,43 @@ class GateMonitorService : Service() {
     }
 
     private fun launchGateOverlay() {
-        if (!PermissionHelper.hasOverlayPermission(this)) return
         val now = System.currentTimeMillis()
-        if (now - lastGateLaunchMillis < 2500L) return
+        if (now - lastGateLaunchMillis < 2200L) return
         lastGateLaunchMillis = now
 
-        val intent = Intent(this, GateActivity::class.java).apply {
+        val gateIntent = Intent(this, GateActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-        startActivity(intent)
+
+        if (PermissionHelper.hasOverlayPermission(this)) {
+            runCatching { startActivity(gateIntent) }
+        }
+
+        // Layer 3: Full-screen intent fallback notification for strict Android 12-14 tablets
+        val fullScreenPending = PendingIntent.getActivity(
+            this,
+            2,
+            gateIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val wakeupNotif = NotificationCompat.Builder(this, WAKEUP_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle("Morning Gate Ready")
+            .setContentText("Log yesterday & commit today's tasks to unlock your apps.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(true)
+            .setFullScreenIntent(fullScreenPending, true)
+            .build()
+
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(WAKEUP_NOTIF_ID, wakeupNotif)
     }
 
     private fun queryForegroundPackage(): String? {
         val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
         val end = System.currentTimeMillis()
-        val begin = end - 10_000L
+        val begin = end - 8_000L
         val events = usm.queryEvents(begin, end)
         val event = UsageEvents.Event()
         var latestPkg: String? = null
@@ -143,21 +182,31 @@ class GateMonitorService : Service() {
         return latestPkg
     }
 
-    private fun createNotificationChannel() {
+    private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "DayGate Morning Monitor",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Keeps DayGate ready right after unlock or Alarmy dismissal."
-            }
             val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    MONITOR_CHANNEL_ID,
+                    "DayGate Morning Monitor",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Keeps DayGate ready right after unlock or Alarmy dismissal."
+                }
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    WAKEUP_CHANNEL_ID,
+                    "DayGate Wakeup Gate",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Wakes DayGate immediately after Alarmy."
+                }
+            )
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildMonitorNotification(): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -165,11 +214,11 @@ class GateMonitorService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
         val modeText = if (AlarmDetector.isAlarmyInstalled(this)) {
-            "Alarmy detected (DayGate yields to Alarmy)"
+            "Alarmy Primary • DayGate wakes right after dismissal"
         } else {
-            "System Clock linked"
+            "System Clock linked • Ready on unlock"
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, MONITOR_CHANNEL_ID)
             .setContentTitle("DayGate Active")
             .setContentText(modeText)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)

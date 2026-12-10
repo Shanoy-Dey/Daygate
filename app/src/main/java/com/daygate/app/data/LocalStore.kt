@@ -1,6 +1,7 @@
 package com.daygate.app.data
 
 import android.content.Context
+import com.daygate.app.model.DailyHistoryEntry
 import com.daygate.app.model.GateBadgeState
 import com.daygate.app.model.MissReason
 import com.daygate.app.model.PodMember
@@ -11,6 +12,7 @@ import com.daygate.app.model.UserSession
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
+import java.time.LocalTime
 
 class LocalStore(context: Context) {
     private val prefs = context.getSharedPreferences("daygate_local_store", Context.MODE_PRIVATE)
@@ -26,7 +28,11 @@ class LocalStore(context: Context) {
         private const val KEY_SNOOZE_UNTIL = "snooze_until"
         private const val KEY_GATED_PACKAGES = "gated_packages"
         private const val KEY_POD_MEMBERS = "pod_members"
+        private const val KEY_POD_CODE = "pod_code"
+        private const val KEY_HISTORY = "daily_history"
         private const val KEY_FORCE_SIMULATE = "force_simulate_gate"
+        private const val KEY_WINDOW_START_HOUR = "window_start_hour"
+        private const val KEY_WINDOW_END_HOUR = "window_end_hour"
 
         val DEFAULT_GATED_APPS = mapOf(
             "com.google.android.youtube" to "YouTube",
@@ -53,7 +59,22 @@ class LocalStore(context: Context) {
         saveTodayTasks(emptyList())
         saveStreaks(StreakStats(gateStreak = 4, executionStreak = 3, shields = 1, podCombo = 3))
         saveGatedPackages(DEFAULT_GATED_APPS.keys)
+        prefs.edit().putString(KEY_POD_CODE, "DG-742").apply()
         seedPodMembers()
+        seedHistory()
+    }
+
+    private fun seedHistory() {
+        val today = LocalDate.now()
+        val entries = listOf(
+            DailyHistoryEntry(today.minusDays(6).toString(), 3, 4, true, listOf(MissReason.OVERPLANNED)),
+            DailyHistoryEntry(today.minusDays(5).toString(), 4, 4, true, emptyList()),
+            DailyHistoryEntry(today.minusDays(4).toString(), 2, 5, true, listOf(MissReason.LOW_ENERGY, MissReason.OVERPLANNED)),
+            DailyHistoryEntry(today.minusDays(3).toString(), 3, 3, true, emptyList()),
+            DailyHistoryEntry(today.minusDays(2).toString(), 4, 5, true, listOf(MissReason.UNEXPECTED)),
+            DailyHistoryEntry(today.minusDays(1).toString(), 3, 4, true, listOf(MissReason.LOW_ENERGY))
+        )
+        saveHistory(entries)
     }
 
     private fun seedPodMembers() {
@@ -92,7 +113,7 @@ class LocalStore(context: Context) {
         savePodMembers(members)
     }
 
-    // --- Auth (Artificial Local Login) ---
+    // --- Auth ---
     fun getSession(): UserSession {
         return UserSession(
             isLoggedIn = prefs.getBoolean(KEY_LOGGED_IN, false),
@@ -107,9 +128,8 @@ class LocalStore(context: Context) {
             .replace("_", " ")
             .split(" ")
             .filter { it.isNotBlank() }
-            .joinToString(" ") { part ->
-                part.replaceFirstChar { it.uppercase() }
-            }.ifBlank { "You" }
+            .joinToString(" ") { part -> part.replaceFirstChar { it.uppercase() } }
+            .ifBlank { "You" }
         prefs.edit()
             .putBoolean(KEY_LOGGED_IN, true)
             .putString(KEY_EMAIL, email.trim())
@@ -119,6 +139,25 @@ class LocalStore(context: Context) {
 
     fun logout() {
         prefs.edit().putBoolean(KEY_LOGGED_IN, false).apply()
+    }
+
+    // --- Morning Window ---
+    fun getWindowStartHour(): Int = prefs.getInt(KEY_WINDOW_START_HOUR, 5)
+    fun getWindowEndHour(): Int = prefs.getInt(KEY_WINDOW_END_HOUR, 13)
+
+    fun setMorningWindow(startHour: Int, endHour: Int) {
+        prefs.edit()
+            .putInt(KEY_WINDOW_START_HOUR, startHour.coerceIn(0, 23))
+            .putInt(KEY_WINDOW_END_HOUR, endHour.coerceIn(1, 23))
+            .apply()
+    }
+
+    fun isWithinMorningWindow(): Boolean {
+        if (prefs.getBoolean(KEY_FORCE_SIMULATE, false)) return true
+        val hour = LocalTime.now().hour
+        val start = getWindowStartHour()
+        val end = getWindowEndHour()
+        return if (start <= end) hour in start..end else (hour >= start || hour <= end)
     }
 
     // --- Morning Gate State ---
@@ -178,6 +217,20 @@ class LocalStore(context: Context) {
         val doneCount = reviewedYesterday.count { it.status == TaskStatus.DONE }
         val totalCount = reviewedYesterday.size.coerceAtLeast(1)
         val pct = (doneCount * 100) / totalCount
+        val reasons = reviewedYesterday.mapNotNull { it.missReason }
+
+        val yesterdayDate = LocalDate.now().minusDays(1).toString()
+        val history = getHistory().filterNot { it.date == yesterdayDate }.toMutableList()
+        history.add(
+            DailyHistoryEntry(
+                date = yesterdayDate,
+                doneCount = doneCount,
+                totalCount = reviewedYesterday.size,
+                gateCleared = true,
+                missReasons = reasons
+            )
+        )
+        saveHistory(history.takeLast(14))
 
         val prev = getStreaks()
         val newGateStreak = prev.gateStreak + 1
@@ -210,6 +263,46 @@ class LocalStore(context: Context) {
 
     fun saveTodayTasks(tasks: List<TaskItem>) {
         prefs.edit().putString(KEY_TODAY_TASKS, encodeTasks(tasks)).apply()
+    }
+
+    // --- History ---
+    fun getHistory(): List<DailyHistoryEntry> {
+        val raw = prefs.getString(KEY_HISTORY, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                val reasonsArr = obj.optJSONArray("missReasons") ?: JSONArray()
+                val reasons = (0 until reasonsArr.length()).mapNotNull { idx ->
+                    runCatching { MissReason.valueOf(reasonsArr.getString(idx)) }.getOrNull()
+                }
+                DailyHistoryEntry(
+                    date = obj.getString("date"),
+                    doneCount = obj.getInt("doneCount"),
+                    totalCount = obj.getInt("totalCount"),
+                    gateCleared = obj.optBoolean("gateCleared", true),
+                    missReasons = reasons
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveHistory(entries: List<DailyHistoryEntry>) {
+        val arr = JSONArray()
+        entries.forEach { e ->
+            val rArr = JSONArray()
+            e.missReasons.forEach { rArr.put(it.name) }
+            arr.put(JSONObject().apply {
+                put("date", e.date)
+                put("doneCount", e.doneCount)
+                put("totalCount", e.totalCount)
+                put("gateCleared", e.gateCleared)
+                put("missReasons", rArr)
+            })
+        }
+        prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
     }
 
     // --- Streaks ---
@@ -249,7 +342,13 @@ class LocalStore(context: Context) {
         prefs.edit().putStringSet(KEY_GATED_PACKAGES, packages).apply()
     }
 
-    // --- Pod Members ---
+    // --- Pod ---
+    fun getPodCode(): String = prefs.getString(KEY_POD_CODE, "DG-742") ?: "DG-742"
+
+    fun setPodCode(code: String) {
+        prefs.edit().putString(KEY_POD_CODE, code.trim().uppercase()).apply()
+    }
+
     fun getPodMembersWithSelf(): List<PodMember> {
         val session = getSession()
         val selfName = session.displayName.ifBlank { "You" }
@@ -279,6 +378,25 @@ class LocalStore(context: Context) {
 
         val others = decodePodMembers(prefs.getString(KEY_POD_MEMBERS, "[]") ?: "[]")
         return listOf(selfMember) + others
+    }
+
+    fun addLocalPodMember(name: String) {
+        val clean = name.trim()
+        if (clean.isBlank()) return
+        val initials = clean.split(" ").filter { it.isNotBlank() }.take(2)
+            .joinToString("") { it.first().uppercase() }.ifBlank { "TM" }
+        val others = decodePodMembers(prefs.getString(KEY_POD_MEMBERS, "[]") ?: "[]").toMutableList()
+        others.add(
+            PodMember(
+                id = "member_${System.currentTimeMillis()}",
+                name = clean,
+                initials = initials,
+                gateState = GateBadgeState.LOCKED,
+                yesterdayPercent = 80,
+                todayTasks = emptyList()
+            )
+        )
+        savePodMembers(others)
     }
 
     fun nudgePodMember(memberId: String) {

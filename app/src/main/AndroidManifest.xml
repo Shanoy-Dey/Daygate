@@ -12,6 +12,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <queries>
@@ -23,17 +24,18 @@
         <package android:name="com.sec.android.app.clockpackage" />
         <package android:name="com.oneplus.deskclock" />
         <package android:name="com.miui.deskclock" />
-        <!-- Popular gated distraction apps -->
-        <package android:name="com.google.android.youtube" />
-        <package android:name="com.instagram.android" />
-        <package android:name="com.twitter.android" />
-        <package android:name="com.reddit.frontpage" />
-        <package android:name="com.android.chrome" />
+        <!-- All launchable apps on the tablet for the App Gate picker -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
         android:allowBackup="true"
+        android:icon="@drawable/daygate_emblem"
         android:label="@string/app_name"
+        android:roundIcon="@drawable/daygate_emblem"
         android:supportsRtl="true"
         android:theme="@style/Theme.DayGate">
 
@@ -63,7 +65,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Monitors foreground app transitions to enforce Morning Gate while yielding to Alarmy and System Clock." />
+                android:value="Monitors foreground transitions to wake DayGate right after Alarmy dismissal while yielding to active alarms." />
         </service>
 
         <receiver
@@ -72,9 +74,22 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.USER_PRESENT" />
+                <action android:name="android.intent.action.SCREEN_ON" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.app.action.NEXT_ALARM_CLOCK_CHANGED" />
             </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".widget.DayGateWidgetProvider"
+            android:exported="true"
+            android:label="DayGate Pod Status">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/daygate_widget_info" />
         </receiver>
     </application>
 
